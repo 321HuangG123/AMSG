@@ -1,459 +1,364 @@
-"""AMSG model components for joint multimodal entity-relation extraction."""
-
-from __future__ import annotations
-
 import math
-from typing import Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import BertModel, BertTokenizer
+from transformers import BertTokenizer, BertModel
 
-from Blip.MODELS.blip import blip_feature_extractor
 from model.ita_itm_gate import UnifiedAlignmentGate
 
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+from Blip.MODELS.blip import blip_feature_extractor
 
-class LinearDropConnect(nn.Linear):
-    """Linear layer with the DropConnect behavior used by the model."""
 
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        bias: bool = True,
-        dropout: float = 0.1,
-    ) -> None:
-        super().__init__(in_features, out_features, bias=bias)
+class LinearDropConnect(nn.Linear):  # 继承 nn.Linear
+    def __init__(self, in_features, out_features, bias=True, dropout=0.1):
+        super(LinearDropConnect, self).__init__(
+            in_features=in_features,
+            out_features=out_features,
+            bias=bias
+        )
         self.dropout = dropout
         self._weight = self.weight
 
-    def sample_mask(self) -> None:
-        """Sample a weight mask for an individual training step."""
+    def sample_mask(self):
+        if self.dropout == 0.:
+            self._weight = self.weight  # 初始化的权重
+        else:
+            mask = self.weight.new_empty(  # 同等大小的mask
+                self.weight.size(),
+                dtype=torch.bool
+            )
+            mask.bernoulli_(self.dropout)  # 伯努利分布填充mask，
+            self._weight = self.weight.masked_fill(mask, 0.)  # 调整 weight   dropout
 
-        if self.dropout == 0.0:
-            self._weight = self.weight
-            return
-
-        mask = torch.empty_like(self.weight, dtype=torch.bool)
-        mask.bernoulli_(self.dropout)
-        self._weight = self.weight.masked_fill(mask, 0.0)
-
-    def forward(self, inputs: torch.Tensor, sample_mask: bool = False) -> torch.Tensor:
-        if self.training:
+    def forward(self, input, sample_mask=False):
+        if self.training:  # 训练时才用 dropout
             if sample_mask:
                 self.sample_mask()
-            return F.linear(inputs, self._weight, self.bias)
-
-        return F.linear(inputs, self.weight * (1.0 - self.dropout), self.bias)
+            return F.linear(input, self._weight, self.bias)
+        else:
+            return F.linear(input, self.weight * (1 - self.dropout),
+                            self.bias)
 
 
 class MultiHeadAttention(nn.Module):
-    """Multi-head scaled dot-product attention for sequence-first tensors."""
-
-    def __init__(
-        self,
-        input_size: int,
-        output_size: int,
-        key_dim: int,
-        value_dim: int,
-        num_heads: int,
-    ) -> None:
-        super().__init__()
+    def __init__(self, input_size, output_size, d_k, d_v, num_heads):
+        super(MultiHeadAttention, self).__init__()
         self.num_heads = num_heads
-        self.key_dim = key_dim
-        self.value_dim = value_dim
+        self.d_k = d_k
+        self.d_v = d_v
 
-        self.query_projection = nn.Linear(input_size, num_heads * key_dim)
-        self.key_projection = nn.Linear(input_size, num_heads * key_dim)
-        self.value_projection = nn.Linear(input_size, num_heads * value_dim)
-        self.output_projection = nn.Linear(num_heads * value_dim, output_size)
+        self.query_linear = nn.Linear(input_size, num_heads * d_k)  # 一头变多头
+        self.key_linear = nn.Linear(input_size, num_heads * d_k)
+        self.value_linear = nn.Linear(input_size, num_heads * d_v)
 
-    def _scaled_dot_product_attention(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        logits = torch.matmul(query, key.transpose(-2, -1))
-        logits = logits / math.sqrt(key.size(-1))
+        self.final_linear = nn.Linear(num_heads * d_v, output_size)
 
-        if attention_mask is not None:
-            expanded_mask = attention_mask.transpose(0, 1).unsqueeze(0).unsqueeze(-1)
-            expanded_mask = expanded_mask.expand(
-                self.num_heads,
-                -1,
-                -1,
-                logits.size(-1),
-            )
-            logits = logits.masked_fill(expanded_mask == 0, float("-inf"))
+    def scaled_dot_product_attention(self, query, key, value, mask=None):
+        matmul_qk = torch.matmul(query, key.transpose(-2, -1))  # num_heads,  batch, mex_len, mex_len
 
-        attention_weights = F.softmax(logits, dim=-1)
-        attention_output = torch.matmul(attention_weights, value)
-        return attention_output, attention_weights
+        # 缩放点积注意力
+        scale = 1.0 / math.sqrt(key.size(-1))
+        logits = matmul_qk * scale
 
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        query_length, batch_size = query.size(0), query.size(1)
+        # 在mask参数不为None时，将mask应用于注意力权重
+        if mask is not None:
+            mask = mask.transpose(0, 1)
+            mask = mask.unsqueeze(0).repeat(matmul_qk.size(0), 1, 1)
+            mask = mask.unsqueeze(-1).repeat(1, 1, 1, matmul_qk.size(-1))
 
-        query = self.query_projection(query)
-        key = self.key_projection(key)
-        value = self.value_projection(value)
+            # print( mask.size(),matmul_qk.size())
+            assert mask.size() == matmul_qk.size()  # 大小统一
+            logits = logits.masked_fill(mask == 0, float('-inf'))
 
-        query = query.view(query.size(0), batch_size, self.num_heads, self.key_dim)
-        key = key.view(key.size(0), batch_size, self.num_heads, self.key_dim)
-        value = value.view(value.size(0), batch_size, self.num_heads, self.value_dim)
+        # 注意力权重
+        attention_weights = nn.functional.softmax(logits, dim=-1)
 
-        query = query.permute(2, 1, 0, 3)
-        key = key.permute(2, 1, 0, 3)
-        value = value.permute(2, 1, 0, 3)
+        output = torch.matmul(attention_weights, value)  # num_heads,  batch, mex_len, d_v
 
-        attention_output, attention_weights = self._scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            attention_mask,
-        )
-        attention_output = attention_output.permute(2, 1, 0, 3).contiguous()
-        attention_output = attention_output.view(
-            query_length,
-            batch_size,
-            self.num_heads * self.value_dim,
-        )
-        return self.output_projection(attention_output), attention_weights
+        return output, attention_weights
+
+    def forward(self, query, key, value, mask=None):
+        # 分别通过线性变换获取查询、键、值
+        query = self.query_linear(query)  # mex_len , batch , num_heads*d_k
+        key = self.key_linear(key)
+        value = self.value_linear(value)
+
+        query = query.view(query.size(0), -1, self.num_heads, self.d_k).transpose(0,
+                                                                                  2)  # num_heads,  batch, mex_len, d_k
+        key = key.view(key.size(0), -1, self.num_heads, self.d_k).transpose(0, 2)
+        value = value.view(value.size(0), -1, self.num_heads, self.d_v).transpose(0, 2)
+
+        # 计算注意力权重
+        scaled_attention, attention_weights = self.scaled_dot_product_attention(query, key, value, mask=mask)
+
+        # 合并多头
+        scaled_attention = scaled_attention.transpose(0, 2).contiguous().view(value.size(2), value.size(1), -1)
+        # 经过最后一层线性变换
+        output = self.final_linear(scaled_attention)
+        return output, attention_weights
 
 
 class MultiHeadTransformerLayer(nn.Module):
-    """Attention, residual normalization, and feed-forward transformation."""
-
-    def __init__(
-        self,
-        input_size: int,
-        hidden_size: int,
-        num_attention_heads: int,
-        dropout_rate: float = 0.1,
-    ) -> None:
-        super().__init__()
-        self.attention = MultiHeadAttention(
-            input_size,
-            hidden_size,
-            hidden_size,
-            hidden_size,
-            num_attention_heads,
-        )
+    def __init__(self, input_size, hidden_size, num_attention_heads, dropout_rate=0.1):
+        super(MultiHeadTransformerLayer, self).__init__()
+        self.attention = MultiHeadAttention(input_size, hidden_size, hidden_size, hidden_size, num_attention_heads)
         self.feed_forward = nn.Sequential(
             nn.Linear(input_size, hidden_size),
             nn.ReLU(),
             nn.Linear(hidden_size, input_size),
-            nn.Dropout(dropout_rate),
+            nn.Dropout(dropout_rate)
         )
-        self.attention_norm = nn.LayerNorm(input_size)
-        self.output_norm = nn.LayerNorm(input_size)
+        self.layer_norm1 = nn.LayerNorm(input_size)
+        self.layer_norm2 = nn.LayerNorm(input_size)
 
-    def forward(
-        self,
-        query: torch.Tensor,
-        key_value: torch.Tensor,
-        gate: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        attention_output, _ = self.attention(query, key_value, key_value)
-        if gate is not None:
-            attention_output = gate * attention_output
+    def forward(self, input_q, input_kv, sim_score=None):
+        # attention
+        attention_output, _ = self.attention(input_q, input_kv, input_kv)
+        if sim_score != None:
+            # torch.mul执行按元素乘法（element-wise multiplication），将sim_score作为缩放因子与attention_output（注意力输出）逐元素相乘。
+            attention_output = self.layer_norm1(input_kv + torch.mul(sim_score, attention_output))
+        else:
+            attention_output = self.layer_norm1(input_kv + attention_output)
 
-        attention_output = self.attention_norm(key_value + attention_output)
+        # Feed-forward layer
         feed_forward_output = self.feed_forward(attention_output)
-        return self.output_norm(attention_output + feed_forward_output)
+        output_seq = self.layer_norm2(attention_output + feed_forward_output)
+
+        return output_seq
 
 
-class EntityDecoder(nn.Module):
-    """Decode span-level entity labels from the fused representations."""
-
-    def __init__(self, args, ner2idx) -> None:
-        super().__init__()
+class ner_unit(nn.Module):
+    def __init__(self, args, ner2idx):
+        super(ner_unit, self).__init__()
         self.hidden_size = args.hidden_size
-        self.entity_label_count = len(ner2idx)
+        self.ner2idx = ner2idx
 
-        self.global_projection = nn.Linear(self.hidden_size * 2, self.hidden_size)
-        self.span_projection = nn.Linear(self.hidden_size * 3, self.hidden_size)
-        self.label_projection = nn.Linear(self.hidden_size, self.entity_label_count)
-        self.layer_norm = nn.LayerNorm(self.hidden_size)
+        self.hid2hid = nn.Linear(self.hidden_size * 3, self.hidden_size)
+        self.hid2tag = nn.Linear(self.hidden_size, len(ner2idx))
+
+        self.elu = nn.ELU()  # 激活函数
+        self.n = nn.Linear(self.hidden_size * 2, self.hidden_size)
+        self.ln = nn.LayerNorm(self.hidden_size)  # 对 -1维度进行当前batch归一化
+
         self.dropout = nn.Dropout(args.dropout)
-        self.activation = nn.ELU()
 
-    def forward(
-        self,
-        shared_features: torch.Tensor,
-        entity_features: torch.Tensor,
-        mask: torch.Tensor,
-        token_positions: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        sequence_length, batch_size, _ = entity_features.size()
+    def forward(self, h_ner1, h_ner2, mask, token_pos=None):
+        length, batch_size, _ = h_ner2.size()
 
-        global_feature = torch.cat([shared_features, entity_features], dim=-1)
-        global_feature = torch.tanh(self.global_projection(global_feature))
-        global_feature = torch.max(global_feature, dim=0).values
-        global_feature = global_feature.unsqueeze(0).repeat(sequence_length, 1, 1)
-        global_feature = global_feature.unsqueeze(0).repeat(sequence_length, 1, 1, 1)
+        h_global = torch.cat((h_ner1, h_ner2), dim=-1)
+        h_global = torch.tanh(self.n(h_global))
 
-        start_features = entity_features.unsqueeze(1).repeat(1, sequence_length, 1, 1)
-        end_features = entity_features.unsqueeze(0).repeat(sequence_length, 1, 1, 1)
-        span_features = torch.cat([start_features, end_features, global_feature], dim=-1)
+        # 将共享特征于实体特征 全局特征扩充成一个 表，
+        h_global = torch.max(h_global, dim=0)[0]  # 一个句子一个特征  batch_size * hidden_size
+        h_global = h_global.unsqueeze(0).repeat(h_ner2.size(0), 1, 1)  # max_len*batch_size*hidden_size
+        h_global = h_global.unsqueeze(0).repeat(h_ner2.size(0), 1, 1, 1)  # max_len*max_len*batch_size*hidden_size
 
-        scores = self.span_projection(span_features)
-        scores = self.activation(self.dropout(self.layer_norm(scores)))
-        scores = torch.sigmoid(self.label_projection(scores))
+        st = h_ner2.unsqueeze(1).repeat(1, length, 1, 1)
+        en = h_ner2.unsqueeze(0).repeat(length, 1, 1, 1)
 
-        upper_triangular = torch.triu(
-            torch.ones(sequence_length, sequence_length, device=entity_features.device)
-        ).unsqueeze(-1)
-        valid_tokens = mask.unsqueeze(1) * mask.unsqueeze(0)
-        valid_spans = upper_triangular * valid_tokens
+        ner = torch.cat((st, en, h_global), dim=-1)
 
-        if token_positions is not None:
-            valid_spans = (
-                valid_spans
-                * token_positions.unsqueeze(1)
-                * token_positions.unsqueeze(0)
-            )
+        ner = self.ln(self.hid2hid(ner))
+        ner = self.elu(self.dropout(ner))
+        ner = torch.sigmoid(self.hid2tag(ner))
 
-        return scores * valid_spans.unsqueeze(-1)
+        diagonal_mask = torch.triu(torch.ones(batch_size, length, length)).to(device)  # 上三角
+        diagonal_mask = diagonal_mask.permute(1, 2, 0)
+
+        mask_s = mask.unsqueeze(1).repeat(1, length, 1)
+        mask_e = mask.unsqueeze(0).repeat(length, 1, 1)
+
+        mask_ner = mask_s * mask_e
+
+        if (token_pos != None):
+            mk_s = token_pos.unsqueeze(1).repeat(1, length, 1)
+            mk_e = token_pos.unsqueeze(0).repeat(length, 1, 1)
+            mask = diagonal_mask * mask_ner * mk_s * mk_e
+        else:
+            mask = diagonal_mask * mask_ner
+
+        mask = mask.unsqueeze(-1).repeat(1, 1, 1, len(self.ner2idx))
+
+        ner = ner * mask
+
+        return ner
 
 
-class RelationDecoder(nn.Module):
-    """Decode relation labels from pairwise fused representations."""
-
-    def __init__(self, args, rel2idx) -> None:
-        super().__init__()
+class re_unit(nn.Module):
+    def __init__(self, args, re2idx):
+        super(re_unit, self).__init__()
         self.hidden_size = args.hidden_size
-        self.relation_label_count = len(rel2idx)
+        self.relation_size = len(re2idx)
+        self.re2idx = re2idx
 
-        self.global_projection = nn.Linear(self.hidden_size * 2, self.hidden_size)
-        self.pair_projection = nn.Linear(self.hidden_size * 3, self.hidden_size)
-        self.label_projection = nn.Linear(self.hidden_size, self.relation_label_count)
-        self.layer_norm = nn.LayerNorm(self.hidden_size)
+        self.hid2hid = nn.Linear(self.hidden_size * 3, self.hidden_size)
+        self.hid2rel = nn.Linear(self.hidden_size, self.relation_size)
+        self.elu = nn.ELU()
+
+        self.r = nn.Linear(self.hidden_size * 2, self.hidden_size)
+        self.ln = nn.LayerNorm(self.hidden_size)
+
         self.dropout = nn.Dropout(args.dropout)
-        self.activation = nn.ELU()
 
-    def forward(
-        self,
-        shared_features: torch.Tensor,
-        relation_features: torch.Tensor,
-        mask: torch.Tensor,
-        token_positions: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        sequence_length, _, _ = relation_features.size()
+    def forward(self, h_re1, h_re2, mask, token_pos=None):
+        length, batch_size, _ = h_re2.size()
 
-        global_feature = torch.cat([shared_features, relation_features], dim=-1)
-        global_feature = torch.tanh(self.global_projection(global_feature))
-        global_feature = torch.max(global_feature, dim=0).values
-        global_feature = global_feature.unsqueeze(0).repeat(sequence_length, 1, 1)
-        global_feature = global_feature.unsqueeze(0).repeat(sequence_length, 1, 1, 1)
+        h_global = torch.cat((h_re1, h_re2), dim=-1)
+        h_global = torch.tanh(self.r(h_global))
 
-        head_features = relation_features.unsqueeze(1).repeat(1, sequence_length, 1, 1)
-        tail_features = relation_features.unsqueeze(0).repeat(sequence_length, 1, 1, 1)
-        pair_features = torch.cat([head_features, tail_features, global_feature], dim=-1)
+        h_global = torch.max(h_global, dim=0)[0]
+        h_global = h_global.unsqueeze(0).repeat(length, 1, 1)
+        h_global = h_global.unsqueeze(0).repeat(length, 1, 1, 1)
 
-        scores = self.pair_projection(pair_features)
-        scores = self.activation(self.dropout(self.layer_norm(scores)))
-        scores = torch.sigmoid(self.label_projection(scores))
+        r1 = h_re2.unsqueeze(1).repeat(1, length, 1, 1)
+        r2 = h_re2.unsqueeze(0).repeat(length, 1, 1, 1)
 
-        valid_tokens = mask.unsqueeze(1) * mask.unsqueeze(0)
-        if token_positions is not None:
-            valid_tokens = (
-                valid_tokens
-                * token_positions.unsqueeze(1)
-                * token_positions.unsqueeze(0)
-            )
+        re = torch.cat((r1, r2, h_global), dim=-1)
 
-        return scores * valid_tokens.unsqueeze(-1)
+        re = self.ln(self.hid2hid(re))
+        re = self.elu(self.dropout(re))
+        re = torch.sigmoid(self.hid2rel(re))
+
+        mask = mask.unsqueeze(-1).repeat(1, 1, self.relation_size)
+        mask_e1 = mask.unsqueeze(1).repeat(1, length, 1, 1)
+        mask_e2 = mask.unsqueeze(0).repeat(length, 1, 1, 1)
+        mask = mask_e1 * mask_e2
+
+        re = re * mask
+
+        return re
+
+
+class RE(nn.Module):
+    def __init__(self, args, re2idx):
+        super(RE, self).__init__()
+        self.hidden_size = args.hidden_size
+        self.relation_size = len(re2idx)
+        self.re2idx = re2idx
+
+        self.hid2hid = nn.Linear(self.hidden_size * 3, self.hidden_size)
+        self.hid2rel = nn.Linear(self.hidden_size, self.relation_size)
+        self.elu = nn.ELU()
+
+        self.r = nn.Linear(self.hidden_size * 2, self.hidden_size)
+        self.ln = nn.LayerNorm(self.hidden_size)
+
+        self.dropout = nn.Dropout(args.dropout)
+
+    def forward(self, h_re1, h_re2, mask, token_pos=None):
+        length, batch_size, _ = h_re2.size()
+
+        h_global = torch.cat((h_re1, h_re2), dim=-1)
+        h_global = torch.tanh(self.r(h_global))
+
+        h_global = torch.max(h_global, dim=0)[0]
+        hre1 = torch.max(h_re1, dim=0)[0]
+        hre2 = torch.max(h_re2, dim=0)[0]
+
+        re = torch.cat((hre1, hre2, h_global), dim=-1)
+
+        re = self.ln(self.hid2hid(re))
+        re = self.elu(self.dropout(re))
+        re = self.hid2rel(re)
+
+        return re
 
 
 class AMSG(nn.Module):
-    """Alignment-Matching Gated fusion model for JMERE."""
-
-    def __init__(self, args, input_size: int, ner2idx, rel2idx) -> None:
-        super().__init__()
+    def __init__(self, args, input_size, ner2idx, rel2idx):
+        super(AMSG, self).__init__()
         self.args = args
-        self.hidden_size = args.hidden_size
 
-        self.entity_decoder = EntityDecoder(args, ner2idx)
-        self.relation_decoder = RelationDecoder(args, rel2idx)
+        self.ner = ner_unit(args, ner2idx)
+        self.re = re_unit(args, rel2idx)
         self.dropout = nn.Dropout(args.dropout)
 
-        self.image_encoder = blip_feature_extractor(
-            pretrained=args.blip_local_path,
-            image_size=args.img_size,
-            vit="base",
-        )
-        for parameter in self.image_encoder.parameters():
-            parameter.requires_grad_(False)
+        self.img_model = blip_feature_extractor(pretrained=args.blip_local_path, image_size=args.img_size, vit='base')
+        for param in self.img_model.parameters():  # 冻结预训练模型
+            param.requires_grad = False
 
-        self.image_feature_projection = LinearDropConnect(
-            input_size,
-            self.hidden_size * 2,
-            dropout=args.dropconnect,
-        )
-        self.text_feature_projection = LinearDropConnect(
-            input_size,
-            self.hidden_size * 3,
-            dropout=args.dropconnect,
-        )
+        self.img_freature_transform = LinearDropConnect(input_size , args.hidden_size * 2, bias=True,
+                                                        dropout=args.dropconnect)
+        self.text_input_transform = LinearDropConnect(input_size, args.hidden_size * 3, bias=True,
+                                                      dropout=args.dropconnect)
 
-        self.entity_self_attention = MultiHeadTransformerLayer(
-            self.hidden_size,
-            self.hidden_size,
-            num_attention_heads=12,
-        )
-        self.relation_self_attention = MultiHeadTransformerLayer(
-            self.hidden_size,
-            self.hidden_size,
-            num_attention_heads=12,
-        )
-        self.entity_cross_attention = MultiHeadTransformerLayer(
-            self.hidden_size,
-            self.hidden_size,
-            num_attention_heads=12,
-        )
-        self.relation_cross_attention = MultiHeadTransformerLayer(
-            self.hidden_size,
-            self.hidden_size,
-            num_attention_heads=12,
-        )
+        self.selftransNER = MultiHeadTransformerLayer(args.hidden_size, args.hidden_size, 12)
+        self.selftransRE = MultiHeadTransformerLayer(args.hidden_size, args.hidden_size, 12)
 
-        self.entity_lstm = nn.LSTM(
-            self.hidden_size,
-            self.hidden_size,
-            num_layers=2,
-            bidirectional=True,
-        )
-        self.relation_lstm = nn.LSTM(
-            self.hidden_size,
-            self.hidden_size,
-            num_layers=2,
-            bidirectional=True,
-        )
-        self.entity_projection = LinearDropConnect(
-            self.hidden_size * 2,
-            self.hidden_size,
-            dropout=args.dropconnect,
-        )
-        self.relation_projection = LinearDropConnect(
-            self.hidden_size * 2,
-            self.hidden_size,
-            dropout=args.dropconnect,
-        )
+        self.crosstransNER = MultiHeadTransformerLayer(args.hidden_size, args.hidden_size, 12)
+        self.crosstransRE = MultiHeadTransformerLayer(args.hidden_size, args.hidden_size, 12)
 
-        special_tokens = ["<s>", "</s>", "<o>", "</o>"]
-        self.text_tokenizer = BertTokenizer.from_pretrained(
-            args.bert_local_path,
-            never_split=special_tokens,
+        self.get_ner_ls_feature = nn.LSTM(args.hidden_size, args.hidden_size, 2, bidirectional=True)
+        self.get_re_ls_feature = nn.LSTM(args.hidden_size, args.hidden_size, 2, bidirectional=True)
+
+        self.tokenizer = BertTokenizer.from_pretrained(args.bert_local_path, never_split=["<s>", "</s>", "<o>", "</o>"])
+        self.bert = BertModel.from_pretrained(args.bert_local_path)
+
+        
+        self.align_gate = UnifiedAlignmentGate(
+            pretrained=r"D:\HuangG\Clip\clip-vit-base-patch32",
+            d_align=512, tau=0.07,
+            lambda_ita=0.1, lambda_itm=0.05,
+            init_alpha=1.0, init_beta=1.0, init_gamma=1.0,
+            freeze_clip=True
         )
-        self.text_encoder = BertModel.from_pretrained(args.bert_local_path)
+        self._last_aux_loss = None
 
-        clip_path = getattr(args, "clip_local_path", "openai/clip-vit-base-patch32")
-        self.alignment_gate = UnifiedAlignmentGate(
-            pretrained=clip_path,
-            d_align=512,
-            tau=0.07,
-            lambda_ita=0.1,
-            lambda_itm=0.05,
-            freeze_clip=True,
-        )
-        self.last_auxiliary_loss: Optional[torch.Tensor] = None
+        # self.ner_proj = nn.Linear(args.hidden_size, args.hidden_size)
+        # self.re_proj = nn.Linear(args.hidden_size, args.hidden_size)
+        self.ner_proj = LinearDropConnect(2*args.hidden_size, args.hidden_size, bias=True,
+                                                      dropout=args.dropconnect)
+        self.re_proj = LinearDropConnect(2*args.hidden_size, args.hidden_size, bias=True,
+                                                      dropout=args.dropconnect)
 
-    def train(self, mode: bool = True):
-        """Keep the frozen BLIP encoder in evaluation mode."""
+    def forward(self, x, images, sents, sim_score, mask, token_pos=None):
 
-        super().train(mode)
-        self.image_encoder.eval()
-        return self
+        # 对sentence
+        x = self.tokenizer(x, return_tensors="pt", padding='longest', is_split_into_words=True).to(device)  # 分词
+        x = self.bert(**x)[0]  # size  batch size * max_len * 768
 
-    def forward(
-        self,
-        token_sequences: Sequence[Sequence[str]],
-        images: torch.Tensor,
-        sentences: Sequence[str],
-        mask: torch.Tensor,
-        token_positions: Optional[torch.Tensor] = None,
-    ):
-        device = images.device
-        tokenized_text = self.text_tokenizer(
-            token_sequences,
-            return_tensors="pt",
-            padding="longest",
-            is_split_into_words=True,
-        ).to(device)
-        text_features = self.text_encoder(**tokenized_text).last_hidden_state
+        img_feature = self.img_model(images, sents, mode='multimodal')
 
-        image_features = self.image_encoder(
-            images,
-            sentences,
-            mode="multimodal",
-        )
-        image_features = torch.tanh(self.image_feature_projection(image_features))
-        image_feature_1, image_feature_2 = image_features.chunk(2, dim=-1)
-        image_feature_1 = torch.max(image_feature_1, dim=1).values
-        image_feature_2 = torch.max(image_feature_2, dim=1).values
+        img_feature = torch.tanh(self.img_freature_transform(img_feature))
+        imf_1, imf_2 = img_feature.chunk(2, -1)
 
-        text_features = text_features.transpose(0, 1)
+        imf_1 = torch.max(imf_1, dim=1)[0]
+        imf_2 = torch.max(imf_2, dim=1)[0]
+
+        ch_0 = imf_1.unsqueeze(0).repeat(4, 1, 1)
+        # re_ch_0 = imf_1.unsqueeze(0).repeat(2, 1, 1)
+
+        # imf_1 = imf_1.unsqueeze(0).repeat(x.size(1), 1, 1)
+        imf_2 = imf_2.unsqueeze(0).repeat(x.size(1), 1, 1)
+
+        x = x.transpose(0, 1)  # 转置  max_len * batch size *768
         if self.training:
-            text_features = self.dropout(text_features)
+            x = self.dropout(x)  # dropout tensor
 
-        text_features = self.text_feature_projection(text_features)
-        text_chunk_0, text_chunk_1, text_chunk_2 = text_features.chunk(3, dim=-1)
+        h = self.text_input_transform(x)
+        h0, h1, h2 = h.chunk(3, -1)
 
-        initial_hidden = image_feature_1.unsqueeze(0).repeat(4, 1, 1)
-        entity_features, _ = self.entity_lstm(
-            text_chunk_0,
-            (initial_hidden, initial_hidden),
-        )
-        relation_features, _ = self.relation_lstm(
-            text_chunk_0,
-            (initial_hidden, initial_hidden),
-        )
+        h_ner, _ = self.get_ner_ls_feature(h0, (ch_0, ch_0))
+        h_re, _ = self.get_re_ls_feature(h0, (ch_0, ch_0))
+        h_ner = self.ner_proj(h_ner)  # (L, B, 2H) -> (L, B, H)
+        h_re = self.re_proj(h_re)  # (L, B, 2H) -> (L, B, H)
 
-        entity_features = self.entity_projection(entity_features)
-        relation_features = self.relation_projection(relation_features)
+        gate, aux = self.align_gate(sents, images, sim_blip=sim_score)  # gate: [B,1]
+        self._last_aux_loss = aux["aux_loss"]
+        gate = gate.view(1, -1, 1)  # 变成 [1, B, 1]，可广播到 [L, B, D]
 
-        gate, auxiliary_outputs = self.alignment_gate(sentences, images)
-        self.last_auxiliary_loss = auxiliary_outputs["aux_loss"]
-        gate = gate.view(1, -1, 1)
+        h_ner2 = self.crosstransNER(imf_2, self.selftransNER(h_ner, h1), gate)
+        h_re2 = self.crosstransRE(imf_2, self.selftransRE(h_re, h2), gate)
 
-        image_tokens = image_feature_2.unsqueeze(0).repeat(text_features.size(0), 1, 1)
-        entity_context = self.entity_self_attention(entity_features, text_chunk_1)
-        relation_context = self.relation_self_attention(relation_features, text_chunk_2)
+        if (token_pos != None):
+            token_pos = token_pos.transpose(0, 1)
 
-        fused_entity_features = self.entity_cross_attention(
-            image_tokens,
-            entity_context,
-            gate,
-        )
-        fused_relation_features = self.relation_cross_attention(
-            image_tokens,
-            relation_context,
-            gate,
-        )
+        ner_score = self.ner(h_ner, h_ner2, mask, token_pos)
+        re_core = self.re(h_re, h_re2, mask, token_pos)
 
-        if token_positions is not None:
-            token_positions = token_positions.transpose(0, 1)
+        return ner_score, re_core
 
-        entity_scores = self.entity_decoder(
-            entity_features,
-            fused_entity_features,
-            mask,
-            token_positions,
-        )
-        relation_scores = self.relation_decoder(
-            relation_features,
-            fused_relation_features,
-            mask,
-            token_positions,
-        )
 
-        return entity_scores, relation_scores
+
