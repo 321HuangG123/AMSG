@@ -133,11 +133,7 @@ class UnifiedAlignmentGate(nn.Module):
         loss_ita, sim_ita = self._ita(txt_feat, img_feat)  # 标量 loss, [B]
         loss_itm, margin = self._itm(txt_feat, img_feat)  # 标量 loss, [B]
 
-        # sim_blip = sim_blip.view(-1).clamp(min=-10.0, max=10.0)
-        # s = self.alpha * sim_blip + self.beta * margin + self.gamma * sim_ita
-        s = self.alpha * margin + self.beta * sim_ita
-
-
+        s = self.alpha * sim_ita + self.beta * margin
 
         gate = torch.sigmoid(s).unsqueeze(1)  # [B,1]
 
